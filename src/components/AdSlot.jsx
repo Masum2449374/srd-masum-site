@@ -1,8 +1,8 @@
 import { DESIGN_SANDBOX } from "../lib/designSandbox.js";
 import { useEffect, useRef, useState } from "react";
 
-// Adsterra slots. Each ad is its own same-site page under /ads/ in a sandboxed iframe, so the
-// global atOptions scripts never clash and cookies/localStorage work. The ad page posts
+// Adsterra slots. Each ad is its own page under /ads/ in a sandboxed iframe with an opaque
+// origin, so ad scripts cannot read this site's cookies or localStorage. The ad page posts
 // {srdAd, filled, h}; the slot sizes to the content and collapses (label too) if nothing fills in 8s.
 const ADS = {
   banner320: { file: "b320", w: 320, h: 50 },
@@ -41,7 +41,9 @@ export default function AdSlot({ type, desktopOnly = false }) {
   useEffect(() => {
     if (!near || !ad) return;
     const onMsg = (e) => {
-      if (e.origin !== window.location.origin || e.source !== frame.current?.contentWindow) return;
+      // Sandboxed ads have an opaque origin ("null"); trust the iframe window, not origin.
+      if (e.source !== frame.current?.contentWindow) return;
+      if (e.origin !== "null" && e.origin !== window.location.origin) return;
       const d = e.data;
       if (!d || d.srdAd !== ad.file) return;
       if (d.filled) {
@@ -69,7 +71,7 @@ export default function AdSlot({ type, desktopOnly = false }) {
           title="Advertisement"
           src={`/ads/${ad.file}`}
           scrolling="no"
-          sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
+          sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
           referrerPolicy="strict-origin-when-cross-origin"
           style={{
             width: fixed ? ad.w : "100%", maxWidth: "100%", height: fixed ? ad.h : (filled ? h : 1),

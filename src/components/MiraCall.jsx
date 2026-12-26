@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { PhoneDisconnect, Microphone, MicrophoneSlash, HandPalm, SpeakerHigh } from "@phosphor-icons/react";
+import { ownerFetchHeaders, clearLegacyOwner } from "../lib/owner.js";
 
 // Voice call with Mira.
 //   mic (getUserMedia, echo-cancelled) -> energy VAD -> MediaRecorder clip -> /api/stt (Whisper, bn/en auto-detect)
@@ -23,9 +24,6 @@ export function unlockAudio() {
   } catch { /* ignore */ }
 }
 
-const OK = "srd-mira-owner";
-const ownerTok = () => { try { return localStorage.getItem(OK) || undefined; } catch { return undefined; } };
-const saveOwner = (t) => { try { t ? localStorage.setItem(OK, t) : localStorage.removeItem(OK); } catch {} };
 const isBn = (t) => /[\u0980-\u09ff]/.test(t);
 const speakable = (t) => t.replace(/https?:\/\/\S+/g, "").replace(/\[\[[^\]]*\]\]/g, "")
   .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, "").replace(/[*_#`>]/g, "").replace(/\s{2,}/g, " ").trim();
@@ -187,11 +185,12 @@ export default function MiraCall({ lang: startLang = "en-US", onClose }) {
     hist.current = [...hist.current, { role: "user", content: q }].slice(-8);
     go("thinking");
     let reply = "";
-    const r = await fetchRetry("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: hist.current, voice: true, owner: ownerTok() }) }, 25000);
+    const r = await fetchRetry("/api/chat", { method: "POST", credentials: "same-origin", headers: ownerFetchHeaders(), body: JSON.stringify({ messages: hist.current, voice: true }) }, 25000);
     if (r && r.ok) {
       const d = await r.json().catch(() => ({})); reply = d.reply || "";
-      if (d.ownerToken) { saveOwner(d.ownerToken); hist.current = hist.current.slice(0, -1); }
-      if (d.logout) { saveOwner(null); hist.current = []; }
+      clearLegacyOwner();
+      if (d.owner) hist.current = hist.current.slice(0, -1);
+      if (d.logout) hist.current = [];
     }
     if (!reply) reply = "Sorry, I had a little trouble. Could you say that again?";
     hist.current = [...hist.current, { role: "assistant", content: reply }].slice(-8);
