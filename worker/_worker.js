@@ -1,38 +1,96 @@
 // Pages advanced-mode worker. Only job: HTTP Range (206) for self-hosted audio under /audio/,
 // which static Pages assets do not serve, so seeking works. Everything else goes to the assets.
 // ---- Security headers applied to every response (CSP, framing, HSTS, permissions, CORS scope).
-const CSP = [
+// script-src uses a per-response nonce + strict-dynamic so first-party boot scripts can load GA,
+// Cloudflare Insights, and Adsterra tags without a scheme-wide https: wildcard. Hosts stay listed
+// for browsers that ignore strict-dynamic. 'unsafe-inline' is kept only as a CSP1 fallback; nonce
+// browsers ignore it. style-src still needs 'unsafe-inline' for the existing inline style blocks.
+const SCRIPT_HOSTS = [
+  "https://static.cloudflareinsights.com",
+  "https://www.googletagmanager.com",
+  "https://www.google-analytics.com",
+  "https://abscloud.org",
+  "https://*.abscloud.org",
+  "https://bauval.org",
+  "https://*.bauval.org",
+  "https://open.spotify.com",
+].join(" ");
+const CONNECT_HOSTS = [
+  "https://www.google-analytics.com",
+  "https://*.google-analytics.com",
+  "https://*.analytics.google.com",
+  "https://www.googletagmanager.com",
+  "https://*.googletagmanager.com",
+  "https://www.google.com",
+  "https://cloudflareinsights.com",
+  "https://static.cloudflareinsights.com",
+  "https://cdn.jsdelivr.net",
+  "https://abscloud.org",
+  "https://*.abscloud.org",
+  "https://bauval.org",
+  "https://*.bauval.org",
+  "https://auctionr.org",
+  "https://cdn.bittenjuxtaposition.com",
+  "https://mamshirt.com",
+  "https://portalfluently.com",
+  "https://static.nresystems.com",
+].join(" ");
+const FRAME_HOSTS = [
+  "https://www.youtube-nocookie.com",
+  "https://www.youtube.com",
+  "https://open.spotify.com",
+].join(" ");
+const cspFor = (nonce) => [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://www.googletagmanager.com https://abscloud.org https:",
+  `script-src 'nonce-${nonce}' 'strict-dynamic' 'unsafe-inline' ${SCRIPT_HOSTS}`,
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob: data: https://cdn.jsdelivr.net",
-  "connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://abscloud.org https:",
-  "frame-src 'self' https:",
+  `connect-src 'self' ${CONNECT_HOSTS}`,
+  `frame-src 'self' ${FRAME_HOSTS}`,
   "worker-src 'self'", "manifest-src 'self'", "object-src 'none'", "base-uri 'self'",
   "frame-ancestors 'none'", "upgrade-insecure-requests",
 ].join("; ");
-function harden(res, url) {
+const newNonce = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function withScriptNonces(res, nonce, path) {
+  const type = res.headers.get("content-type") || "";
+  const htmlPath = path === "/" || path.endsWith("/") || path.endsWith(".html") || !/\.[a-z0-9]{1,8}$/i.test(path);
+  if (!res.body || !(type.includes("text/html") || (!type && htmlPath))) return res;
+  const html = await res.text();
+  if (!/^\s*</.test(html)) return new Response(html, { status: res.status, statusText: res.statusText, headers: res.headers });
+  const next = html.replace(/<script\b([^>]*)>/gi, (tag, attrs) => (/\bnonce\s*=/.test(attrs) ? tag : `<script nonce="${nonce}"${attrs}>`));
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  if (!type) headers.set("content-type", "text/html; charset=utf-8");
+  return new Response(next, { status: res.status, statusText: res.statusText, headers });
+}
+function harden(res, url, nonce) {
   const r = new Response(res.body, res); // mutable copy (redirects/asset responses are immutable)
   const h = r.headers, p = url.pathname;
   const ads = p.startsWith("/ads/"); // ad pages are framed by our own pages and load third-party ad scripts
+  const shared = p.startsWith("/audio/") || p === "/.well-known/assetlinks.json";
   if (ads) { h.set("content-security-policy", "frame-ancestors 'self'"); h.set("x-frame-options", "SAMEORIGIN"); }
-  else { h.set("content-security-policy", CSP); h.set("x-frame-options", "DENY"); }
+  else { h.set("content-security-policy", cspFor(nonce)); h.set("x-frame-options", "DENY"); }
   h.set("strict-transport-security", "max-age=31536000; includeSubDomains");
   h.set("permissions-policy", "camera=(), geolocation=(), payment=(), usb=(), microphone=(self), autoplay=(self), fullscreen=(self \"https://www.youtube-nocookie.com\" \"https://www.youtube.com\")");
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "strict-origin-when-cross-origin");
-  if (!(p.startsWith("/audio/") || p === "/.well-known/assetlinks.json")) h.delete("access-control-allow-origin");
+  h.set("cross-origin-opener-policy", "same-origin-allow-popups");
+  h.set("cross-origin-resource-policy", shared ? "cross-origin" : "same-origin");
+  if (!shared) h.delete("access-control-allow-origin");
   return r;
 }
 
 export default {
   async fetch(req, env, ctx) {
     const u0 = new URL(req.url);
+    const nonce = newNonce();
     if ((u0.pathname === "/go" || u0.pathname === "/go/") && (req.method === "GET" || req.method === "HEAD"))
-      return harden(new Response(null, { status: 302, headers: { location: "https://auctionr.org/4/1634ebe4a29898706c5e5062103a2477", "cache-control": "no-store" } }), u0);
-    return harden(await handle(req, env, ctx), u0);
+      return harden(new Response(null, { status: 302, headers: { location: "https://auctionr.org/4/1634ebe4a29898706c5e5062103a2477", "cache-control": "no-store" } }), u0, nonce);
+    let res = await handle(req, env, ctx);
+    if (!u0.pathname.startsWith("/ads/")) res = await withScriptNonces(res, nonce, u0.pathname);
+    return harden(res, u0, nonce);
   },
 };
 

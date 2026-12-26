@@ -79,6 +79,9 @@ test("Package manifest drops unused react-router-dom and pins font packages", ()
   assert.equal(pkg.dependencies["@fontsource/archivo-black"], "5.3.0");
   assert.equal(pkg.dependencies["@fontsource/dm-sans"], "5.3.0");
   assert.equal(pkg.dependencies["@fontsource/ibm-plex-mono"], "5.3.0");
+  assert.match(pkg.devDependencies.vite, /^[\^~]?5\./);
+  assert.equal(pkg.devDependencies.wrangler, "4.177.0");
+  assert.match(String(pkg.devDependencies.sharp), /^[\^~]?0\.35\./);
   assert.equal(lock.packages[""].dependencies["react-router-dom"], undefined);
   assert.equal(lock.packages["node_modules/@fontsource/archivo-black"].version, "5.3.0");
   const sources = ["src", "index.html"].flatMap((p) => {
@@ -99,7 +102,54 @@ test("/go redirects include HSTS and framing protections", async () => {
     assert.equal(r.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
     assert.equal(r.headers.get("x-frame-options"), "DENY");
     assert.equal(r.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(r.headers.get("cross-origin-opener-policy"), "same-origin-allow-popups");
+    assert.equal(r.headers.get("cross-origin-resource-policy"), "same-origin");
   }
+});
+
+test("HTML responses get a nonce CSP without broad https: script/connect/frame wildcards", async () => {
+  const env = {
+    ASSETS: {
+      async fetch() {
+        return new Response("<!doctype html><html><head><script>window.__t=1</script></head><body></body></html>", {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+    },
+  };
+  const r = await fetchWorker("/", { env });
+  const csp = r.headers.get("content-security-policy") || "";
+  const html = await r.text();
+  const nonce = (/script-src 'nonce-([0-9a-f]+)'/.exec(csp) || [])[1];
+  assert.ok(nonce);
+  assert.match(csp, /'strict-dynamic'/);
+  assert.match(csp, /https:\/\/www\.googletagmanager\.com/);
+  assert.match(csp, /https:\/\/static\.cloudflareinsights\.com/);
+  assert.match(csp, /https:\/\/cdn\.jsdelivr\.net/);
+  assert.match(csp, /https:\/\/www\.youtube-nocookie\.com/);
+  assert.doesNotMatch(csp, /script-src[^;]*\shttps:(?:\s|;|$)/);
+  assert.doesNotMatch(csp, /connect-src[^;]*\shttps:(?:\s|;|$)/);
+  assert.doesNotMatch(csp, /frame-src[^;]*\shttps:(?:\s|;|$)/);
+  assert.match(html, new RegExp(`<script nonce="${nonce}">`));
+  assert.equal(r.headers.get("cross-origin-opener-policy"), "same-origin-allow-popups");
+  assert.equal(r.headers.get("cross-origin-resource-policy"), "same-origin");
+});
+
+test("Audio and assetlinks stay cross-origin readable", async () => {
+  const env = {
+    ASSETS: {
+      async fetch() {
+        return new Response("ID3", { headers: { "content-type": "audio/mpeg", "access-control-allow-origin": "*" } });
+      },
+    },
+  };
+  const audio = await worker.fetch(new Request(ORIGIN + "/audio/laal-dupatta.mp3"), env, {});
+  assert.equal(audio.headers.get("cross-origin-resource-policy"), "cross-origin");
+  assert.equal(audio.headers.get("access-control-allow-origin"), "*");
+  const links = await fetchWorker("/.well-known/assetlinks.json", { env });
+  assert.equal(links.status, 200);
+  assert.equal(links.headers.get("cross-origin-resource-policy"), "cross-origin");
+  assert.equal(links.headers.get("access-control-allow-origin"), "*");
 });
 
 test("/api/chat requires matching Origin or Referer", async () => {
