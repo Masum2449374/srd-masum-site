@@ -1,38 +1,96 @@
 // Pages advanced-mode worker. Only job: HTTP Range (206) for self-hosted audio under /audio/,
 // which static Pages assets do not serve, so seeking works. Everything else goes to the assets.
 // ---- Security headers applied to every response (CSP, framing, HSTS, permissions, CORS scope).
-const CSP = [
+// script-src uses a per-response nonce + strict-dynamic so first-party boot scripts can load GA,
+// Cloudflare Insights, and Adsterra tags without a scheme-wide https: wildcard. Hosts stay listed
+// for browsers that ignore strict-dynamic. 'unsafe-inline' is kept only as a CSP1 fallback; nonce
+// browsers ignore it. style-src still needs 'unsafe-inline' for the existing inline style blocks.
+const SCRIPT_HOSTS = [
+  "https://static.cloudflareinsights.com",
+  "https://www.googletagmanager.com",
+  "https://www.google-analytics.com",
+  "https://abscloud.org",
+  "https://*.abscloud.org",
+  "https://bauval.org",
+  "https://*.bauval.org",
+  "https://open.spotify.com",
+].join(" ");
+const CONNECT_HOSTS = [
+  "https://www.google-analytics.com",
+  "https://*.google-analytics.com",
+  "https://*.analytics.google.com",
+  "https://www.googletagmanager.com",
+  "https://*.googletagmanager.com",
+  "https://www.google.com",
+  "https://cloudflareinsights.com",
+  "https://static.cloudflareinsights.com",
+  "https://cdn.jsdelivr.net",
+  "https://abscloud.org",
+  "https://*.abscloud.org",
+  "https://bauval.org",
+  "https://*.bauval.org",
+  "https://auctionr.org",
+  "https://cdn.bittenjuxtaposition.com",
+  "https://mamshirt.com",
+  "https://portalfluently.com",
+  "https://static.nresystems.com",
+].join(" ");
+const FRAME_HOSTS = [
+  "https://www.youtube-nocookie.com",
+  "https://www.youtube.com",
+  "https://open.spotify.com",
+].join(" ");
+const cspFor = (nonce) => [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://www.googletagmanager.com https://abscloud.org https:",
+  `script-src 'nonce-${nonce}' 'strict-dynamic' 'unsafe-inline' ${SCRIPT_HOSTS}`,
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob: data: https://cdn.jsdelivr.net",
-  "connect-src 'self' https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://abscloud.org https:",
-  "frame-src 'self' https:",
+  `connect-src 'self' ${CONNECT_HOSTS}`,
+  `frame-src 'self' ${FRAME_HOSTS}`,
   "worker-src 'self'", "manifest-src 'self'", "object-src 'none'", "base-uri 'self'",
   "frame-ancestors 'none'", "upgrade-insecure-requests",
 ].join("; ");
-function harden(res, url) {
+const newNonce = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function withScriptNonces(res, nonce, path) {
+  const type = res.headers.get("content-type") || "";
+  const htmlPath = path === "/" || path.endsWith("/") || path.endsWith(".html") || !/\.[a-z0-9]{1,8}$/i.test(path);
+  if (!res.body || !(type.includes("text/html") || (!type && htmlPath))) return res;
+  const html = await res.text();
+  if (!/^\s*</.test(html)) return new Response(html, { status: res.status, statusText: res.statusText, headers: res.headers });
+  const next = html.replace(/<script\b([^>]*)>/gi, (tag, attrs) => (/\bnonce\s*=/.test(attrs) ? tag : `<script nonce="${nonce}"${attrs}>`));
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  if (!type) headers.set("content-type", "text/html; charset=utf-8");
+  return new Response(next, { status: res.status, statusText: res.statusText, headers });
+}
+function harden(res, url, nonce) {
   const r = new Response(res.body, res); // mutable copy (redirects/asset responses are immutable)
   const h = r.headers, p = url.pathname;
   const ads = p.startsWith("/ads/"); // ad pages are framed by our own pages and load third-party ad scripts
+  const shared = p.startsWith("/audio/") || p === "/.well-known/assetlinks.json";
   if (ads) { h.set("content-security-policy", "frame-ancestors 'self'"); h.set("x-frame-options", "SAMEORIGIN"); }
-  else { h.set("content-security-policy", CSP); h.set("x-frame-options", "DENY"); }
+  else { h.set("content-security-policy", cspFor(nonce)); h.set("x-frame-options", "DENY"); }
   h.set("strict-transport-security", "max-age=31536000; includeSubDomains");
   h.set("permissions-policy", "camera=(), geolocation=(), payment=(), usb=(), microphone=(self), autoplay=(self), fullscreen=(self \"https://www.youtube-nocookie.com\" \"https://www.youtube.com\")");
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "strict-origin-when-cross-origin");
-  if (!(p.startsWith("/audio/") || p === "/.well-known/assetlinks.json")) h.delete("access-control-allow-origin");
+  h.set("cross-origin-opener-policy", "same-origin-allow-popups");
+  h.set("cross-origin-resource-policy", shared ? "cross-origin" : "same-origin");
+  if (!shared) h.delete("access-control-allow-origin");
   return r;
 }
 
 export default {
   async fetch(req, env, ctx) {
     const u0 = new URL(req.url);
+    const nonce = newNonce();
     if ((u0.pathname === "/go" || u0.pathname === "/go/") && (req.method === "GET" || req.method === "HEAD"))
-      return new Response(null, { status: 302, headers: { location: "https://auctionr.org/4/1634ebe4a29898706c5e5062103a2477", "cache-control": "no-store" } });
-    return harden(await handle(req, env, ctx), new URL(req.url));
+      return harden(new Response(null, { status: 302, headers: { location: "https://auctionr.org/4/1634ebe4a29898706c5e5062103a2477", "cache-control": "no-store" } }), u0, nonce);
+    let res = await handle(req, env, ctx);
+    if (!u0.pathname.startsWith("/ads/")) res = await withScriptNonces(res, nonce, u0.pathname);
+    return harden(res, u0, nonce);
   },
 };
 
@@ -45,7 +103,7 @@ const handle = async (req, env, ctx) => {
     if (/^\/song\/laal-cover\/?$/.test(url.pathname)) return Response.redirect(`${url.origin}/song/laal-dupatta/${url.search}`, 301);
     if (/^\/song\/ayna-nadir-khate-cover\/?$/.test(url.pathname)) return Response.redirect(`${url.origin}/song/tomar-jonno-mon-kandere/${url.search}`, 301);
     if (url.pathname === "/.well-known/assetlinks.json") return new Response(JSON.stringify([{relation:["delegate_permission/common.handle_all_urls"],target:{namespace:"android_app",package_name:"com.bbroot.srdmasum",sha256_cert_fingerprints:["CB:C3:8E:CE:0C:34:90:39:D1:A6:2D:30:B9:30:43:E2:39:B9:59:DC:66:D1:C8:3C:C0:43:5C:39:44:44:6C:34"]}}]), { headers: { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "public, max-age=3600" } });
-    if (url.pathname === "/api/visits") return visits(req, env);
+    if (url.pathname === "/api/visits") return visits(req, env, url);
     if (url.pathname === "/api/chat") return chat(req, env, url, ctx);
     if (url.pathname === "/api/tts") return tts(req, env);
     if (url.pathname === "/api/stt") return stt(req, env);
@@ -137,14 +195,24 @@ async function catalogAudio(req, env, url) {
   return object ? new Response(object.body, { status, headers }) : new Response("Not found", { status: 404 });
 }
 
+// Same-site browser calls send Origin; some older clients omit it and send Referer instead.
+const fromSite = (req, url) => {
+  const origin = req.headers.get("origin");
+  if (origin) return origin === url.origin;
+  return (req.headers.get("referer") || "").startsWith(url.origin + "/");
+};
+
 // Real visitor counter backed by KV (binding VISITS, key "count").
 // POST counts at most once per browser per day (cookie srdv=<date>; the client also keeps a localStorage mark).
-async function visits(req, env) {
+async function visits(req, env, url) {
   const h = { "content-type": "application/json", "cache-control": "no-store" };
   if (!env.VISITS) return new Response(JSON.stringify({ error: "no kv" }), { status: 503, headers: h });
   const read = async () => Number(String((await env.VISITS.get("count")) || "0").replace(/\D/g, "")) || 0;
   if (req.method === "GET") return new Response(JSON.stringify({ count: await read() }), { headers: h });
   if (req.method !== "POST") return new Response(null, { status: 405, headers: { ...h, allow: "GET, POST" } });
+  if (!fromSite(req, url)) return new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: h });
+  const ip = req.headers.get("cf-connecting-ip") || "0";
+  if (await hit(`visrl:${ip}:${Math.floor(Date.now() / 60000)}`, 120) > 20) return new Response(JSON.stringify({ error: "rate" }), { status: 429, headers: h });
   const day = new Date(Date.now() + 6 * 3600e3).toISOString().slice(0, 10); // Asia/Dhaka day
   const seen = (req.headers.get("cookie") || "").includes(`srdv=${day}`);
   let count = await read();
@@ -195,13 +263,23 @@ async function validOwner(env, tok) {
   return sameSecret(m[2], await ownerSig(env, m[1]));
 }
 async function isPasscode(env, t) { const p = normPass(env.OWNER_PASSCODE); return !!p && p.length >= 4 && sameSecret(normPass(t), p); }
+const OWNER_COOKIE = "srd_own";
+const ownerCookie = (v, maxAge = TOKEN_DAYS * 86400) => `${OWNER_COOKIE}=${v}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+const readCookie = (req, n) => (req.headers.get("cookie") || "").split(/;\s*/).map((c) => c.split("=")).find(([k]) => k === n)?.[1] || "";
+const bearerTok = (req) => (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+async function ownerSession(req, env) {
+  const cookie = readCookie(req, OWNER_COOKIE);
+  if (await validOwner(env, cookie)) return { ok: true, migrate: false };
+  const bearer = bearerTok(req);
+  if (bearer && await validOwner(env, bearer)) return { ok: true, migrate: true, token: bearer };
+  return { ok: false, migrate: false };
+}
 
 async function chat(req, env, url, ctx) {
   const h = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
-  const out = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: h });
+  const out = (o, status = 200, extra = {}) => new Response(JSON.stringify(o), { status, headers: { ...h, ...extra } });
   if (req.method !== "POST") return out({ error: "POST only" }, 405);
-  const origin = req.headers.get("origin");
-  if (origin && origin !== url.origin) return out({ error: "forbidden" }, 403);
+  if (!fromSite(req, url)) return out({ error: "forbidden" }, 403);
   if (!env.BENPAY_API_KEY) return out({ error: "chat unavailable" }, 503);
   const ip = req.headers.get("cf-connecting-ip") || "0";
   const now = Date.now(), r = RL.get(ip);
@@ -227,28 +305,33 @@ async function chat(req, env, url, ctx) {
     const pkeys = ["mpc:" + ipk, "mpc:all"]; // IPv6 grouped by /64
     const blocked = await limited(env, [pkeys[0]], 5, 9e5) || await limited(env, [pkeys[1]], 30, 9e5);
     if (blocked) return out({ reply: "Sorry, I can't help with that. Want a song recommendation? 🎵" });
-    if (await isPasscode(env, last)) return out({ reply: "Welcome back, Masum sir! 🙂 How can I help you today?", ownerToken: await makeOwnerToken(env) });
+    if (await isPasscode(env, last)) {
+      const tok = await makeOwnerToken(env);
+      return out({ reply: "Welcome back, Masum sir! 🙂 How can I help you today?", owner: true }, 200, { "set-cookie": ownerCookie(tok) });
+    }
     await note(env, pkeys);
   }
   for (let i = msgs.length - 2; i >= 0; i--) if (msgs[i].role === "user" && await isPasscode(env, msgs[i].content)) msgs.splice(i, 1);
-  let OWNER = await validOwner(env, body?.owner);
+  const sess = await ownerSession(req, env);
+  let OWNER = sess.ok;
+  const ownerHdr = sess.migrate ? { "set-cookie": ownerCookie(sess.token) } : {};
   // Privacy-safe usage counter: per Dhaka day only counts + a coarse topic tag. No text, no IP stored.
   if (!OWNER) { const ua = req.headers.get("user-agent") || "";
     if (ua && !PLAY_BOT.test(ua) && req.headers.get("cf-verified-bot") !== "true") {
       const p = miraNote(env, url, msgs.filter((m) => m.role === "user").length <= 1, miraTopic(last));
       if (ctx?.waitUntil) ctx.waitUntil(p); } }
-  if (OWNER && /^(লগ ?আউট|log ?out)[.!।]?$/i.test(last.trim())) return out({ reply: "Done, Masum sir — you're logged out. See you soon!", logout: true });
+  if (OWNER && /^(লগ ?আউট|log ?out)[.!।]?$/i.test(last.trim())) return out({ reply: "Done, Masum sir — you're logged out. See you soon!", logout: true }, 200, { "set-cookie": ownerCookie("", 0) });
   if (OWNER && /^(requests?|song ?requests?|অনুরোধ(গুলো)?|গানের অনুরোধ(গুলো)?|रिक्वेस्ट)[?.!।]?$/i.test(last.trim())) {
     const list = await listRequests(env, 20);
-    return out({ reply: list.length ? "Song requests (newest first), Masum sir:\n" + list.map((r, i) => `${i + 1}. ${r.song} — ${r.artist}${r.name ? ` (${r.name})` : ""}${r.note ? ` · ${r.note}` : ""} · ${new Date(r.t + 6 * 3600e3).toISOString().slice(0, 16).replace("T", " ")} BD`).join("\n") : "No song requests yet, Masum sir 🙂" });
+    return out({ reply: list.length ? "Song requests (newest first), Masum sir:\n" + list.map((r, i) => `${i + 1}. ${r.song} — ${r.artist}${r.name ? ` (${r.name})` : ""}${r.note ? ` · ${r.note}` : ""} · ${new Date(r.t + 6 * 3600e3).toISOString().slice(0, 16).replace("T", " ")} BD`).join("\n") : "No song requests yet, Masum sir 🙂" }, 200, ownerHdr);
   }
   if (OWNER && /^(plays?|play ?counts?|প্লে|প্লে ?কাউন্ট|কতবার বাজল)[?.!।]?$/i.test(last.trim())) {
     const list = await listPlays(env);
-    return out({ reply: list.length ? "Play counts (most to least), Masum sir:\n" + list.slice(0, 30).map((r, i) => `${i + 1}. ${r.slug} — ${r.n} plays, ${r.listeners} listeners`).join("\n") : "No plays recorded yet, Masum sir 🙂" });
+    return out({ reply: list.length ? "Play counts (most to least), Masum sir:\n" + list.slice(0, 30).map((r, i) => `${i + 1}. ${r.slug} — ${r.n} plays, ${r.listeners} listeners`).join("\n") : "No plays recorded yet, Masum sir 🙂" }, 200, ownerHdr);
   }
   if (OWNER && /^(signups?|subscribers?|সাইন ?আপ(গুলো)?|সাবস্ক্রাইবার)[?.!।]?$/i.test(last.trim())) {
     const list = await listSignups(env, 50);
-    return out({ reply: list.length ? `New-release sign-ups (${list.length}${list.length >= 50 ? "+" : ""}), Masum sir:\n` + list.map((r, i) => `${i + 1}. ${r.email} · ${new Date(r.t + 6 * 3600e3).toISOString().slice(0, 16).replace("T", " ")} BD`).join("\n") : "No sign-ups yet, Masum sir 🙂" });
+    return out({ reply: list.length ? `New-release sign-ups (${list.length}${list.length >= 50 ? "+" : ""}), Masum sir:\n` + list.map((r, i) => `${i + 1}. ${r.email} · ${new Date(r.t + 6 * 3600e3).toISOString().slice(0, 16).replace("T", " ")} BD`).join("\n") : "No sign-ups yet, Masum sir 🙂" }, 200, ownerHdr);
   }
   if (!OWNER && PROBE_IN.test(last)) return out({ reply: NEUTRAL(last) });
   if (!CTX || now - CTX_AT > 600000) {
@@ -293,7 +376,7 @@ VOICE CALL MODE: the visitor is talking to you on a live voice call and your rep
   const G = (r) => OWNER ? r : guardOut(r, last);
   const base = [{ role: "system", content: sys2 }, ...msgs];
   const first = await callModel(env, base);
-  if (!first.reply) { console.log("chat upstream fail:", first.why); return out({ error: "upstream", reply: "Sorry, I can't answer right now — please try again soon." }, 502); }
+  if (!first.reply) { console.log("chat upstream fail:", first.why); return out({ error: "upstream", reply: "Sorry, I can't answer right now — please try again soon." }, 502, ownerHdr); }
   const RQ = /\[\[\s*request:\s*([^\]]{1,300})\]\]/i;
   const rq = RQ.exec(first.reply);
   if (rq) {
@@ -312,7 +395,7 @@ VOICE CALL MODE: the visitor is talking to you on a live voice call and your rep
   }
   const MARK = /\[\[\s*search:\s*([^\]]{1,120})\]\]/gi;
   const queries = [...new Set([...first.reply.matchAll(MARK)].map((m) => m[1].trim()))].slice(0, 2);
-  if (!queries.length) return out({ reply: G(tidy(first.reply, NOCJK)) });
+  if (!queries.length) return out({ reply: G(tidy(first.reply, NOCJK)) }, 200, ownerHdr);
   const found = [];
   for (const q of queries) {
     const vids = await ytCached(env, q);
@@ -323,10 +406,10 @@ VOICE CALL MODE: the visitor is talking to you on a live voice call and your rep
     const look = found.map((f) => `Query "${f.q}":\n` + (f.vids.length ? f.vids.map((v, k) => `${k + 1}. "${v.title}" — ${v.channel}${v.len ? ` (${v.len})` : ""} https://www.youtube.com/watch?v=${v.id}`).join("\n") : "(no results)")).join("\n");
     const second = await callModel(env, [...base, { role: "assistant", content: first.reply },
       { role: "system", content: `YOUTUBE LOOKUP (real results fetched just now):\n${look}\nNow write the final reply to the visitor in their language. Say confidently what you found, e.g. "Found it on YouTube:", then the best 1-2 matches (prefer the original/official version) as: title — channel, then the watch URL exactly as listed. Mention briefly that it isn't on this site yet if it's not in SITE DATA. You may add one line of general knowledge about the song/singer (no lyrics). Do not output any [[search]] marker, do not mention how the lookup works, and use only URLs from SITE DATA or this lookup.` }]);
-    if (second.reply) return out({ reply: G(tidy(second.reply.replace(MARK, ""), NOCJK)) + "\n" + spotify, yt: true });
+    if (second.reply) return out({ reply: G(tidy(second.reply.replace(MARK, ""), NOCJK)) + "\n" + spotify, yt: true }, 200, ownerHdr);
   }
   const fb = first.reply.replace(MARK, (_, q) => { const e = encodeURIComponent(q.trim()); return `YouTube: https://www.youtube.com/results?search_query=${e}\nSpotify: https://open.spotify.com/search/${e}`; });
-  return out({ reply: G(tidy(fb, NOCJK)), yt: false });
+  return out({ reply: G(tidy(fb, NOCJK)), yt: false }, 200, ownerHdr);
 }
 
 // ---- Internals guard: neutral refusal for probing questions and for any reply that leaks internals.
@@ -371,9 +454,10 @@ async function songRequest(req, env, url) {
 async function songRequests(req, env, url) {
   const h = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
   if (req.method !== "GET") return new Response(JSON.stringify({ error: "GET only" }), { status: 405, headers: h });
-  const tok = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!(await validOwner(env, tok))) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: h });
-  return new Response(JSON.stringify({ requests: await listRequests(env, 100) }), { headers: h });
+  const sess = await ownerSession(req, env);
+  if (!sess.ok) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: h });
+  const extra = sess.migrate ? { "set-cookie": ownerCookie(sess.token) } : {};
+  return new Response(JSON.stringify({ requests: await listRequests(env, 100) }), { headers: { ...h, ...extra } });
 }
 
 // ---- Play counter: KV "play:<slug>" = count. One count per IP+song per 30 min, 20k counts/day overall.
@@ -610,7 +694,6 @@ async function stt(req, env) {
   if (buf.byteLength > 2_500_000) return J({ error: "too long" }, 413);
   let b64 = ""; const u8 = new Uint8Array(buf); for (let i = 0; i < u8.length; i += 0x8000) b64 += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); b64 = btoa(b64);
   const mime = (req.headers.get("content-type") || "audio/webm").split(";")[0].trim();
-  const t0 = Date.now();
   const whisperRun = (language) => env.AI.run("@cf/openai/whisper-large-v3-turbo", { audio: b64, task: "transcribe", vad_filter: true, ...(language ? { language } : {}) });
   const whisper = async () => {
     let r = await whisperRun(), lang = r?.transcription_info?.language, prob = r?.transcription_info?.language_probability ?? 0;
@@ -624,8 +707,6 @@ async function stt(req, env) {
   if (!out) return J({ error: "stt failed" }, 502);
   let text = out.text;
   if (/^(thanks for watching!?|[.\s]+|subtitles by.*|.*amara\.org.*)$/i.test(text)) text = "";
-  // TEMP debug (no audio stored): visible in `wrangler pages deployment tail`
-  console.log(JSON.stringify({ stt: out.src, lang: out.lang, ms: Date.now() - t0, bytes: buf.byteLength, mime, text: text.slice(0, 200) }));
   return J({ text, lang: out.lang === "en" ? "en" : "bn", src: out.src });
 }
 
@@ -673,7 +754,6 @@ async function pbkdf2(pw, saltB64, iter) {
   return b64(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, key, 256));
 }
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", te.encode(s)));
-const readCookie = (req, n) => (req.headers.get("cookie") || "").split(/;\s*/).map((c) => c.split("=")).find(([k]) => k === n)?.[1] || "";
 const sessCookie = (v, maxAge) => `${SESSION_COOKIE}=${v}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
 const pubUser = (u) => u && { username: u.username, displayName: u.display_name, bio: u.bio, joined: u.created_at, avatar: u.avatar_key ? "/media/avatars/" + u.avatar_key : null, verified: !!u.verified };
 async function currentUser(req, env) {

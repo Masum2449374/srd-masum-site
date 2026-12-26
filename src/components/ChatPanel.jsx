@@ -1,13 +1,10 @@
 import { gaEvent } from "../lib/ga.js";
+import { ownerFetchHeaders, clearLegacyOwner } from "../lib/owner.js";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { callSupported, unlockAudio } from "./MiraCall.jsx";
 const MiraCall = lazy(() => import("./MiraCall.jsx"));
 import { X, PaperPlaneRight, Sparkle, Microphone, Phone } from "@phosphor-icons/react";
-
-const OWNER_KEY = "srd-mira-owner";
-export const getOwner = () => { try { return localStorage.getItem(OWNER_KEY) || undefined; } catch { return undefined; } };
-export const setOwner = (t) => { try { t ? localStorage.setItem(OWNER_KEY, t) : localStorage.removeItem(OWNER_KEY); } catch {} };
 const GREETING = "Hi, I'm Mira 💙 SRD Masum's assistant. Let’s find your next favorite song. Ask about music, artists or lyrics — in any language.";
 const CHIPS = ["Spotify link?", "Who sings Aashiqana?", "What's the newest song?", "How do I contact SRD Masum?"];
 const KEY = "srd-chat";
@@ -71,10 +68,11 @@ export default function ChatPanel({ open, onClose }) {
     setMsgs(next); setText(""); setBusy(true);
     gaEvent("mira_message", { message_number: next.filter((m) => m.role === "user").length });
     try {
-      const r = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: next.slice(cut.current).slice(-8), owner: getOwner() }) });
+      const r = await fetch("/api/chat", { method: "POST", credentials: "same-origin", headers: ownerFetchHeaders(), body: JSON.stringify({ messages: next.slice(cut.current).slice(-8) }) });
       const d = await r.json().catch(() => ({}));
-      if (d.ownerToken) { setOwner(d.ownerToken); setMsgs((m) => m.map((x, i) => (i === m.length - 1 && x.role === "user" ? { ...x, content: "••••••" } : x))); }
-      if (d.logout) { setOwner(null); cut.current = next.length; }
+      if (r.ok) clearLegacyOwner();
+      if (d.owner) setMsgs((m) => m.map((x, i) => (i === m.length - 1 && x.role === "user" ? { ...x, content: "••••••" } : x)));
+      if (d.logout) cut.current = next.length;
       setMsgs((m) => [...m, { role: "assistant", content: d.reply || "Sorry, something went wrong. Please try again." }]);
     } catch {
       setMsgs((m) => [...m, { role: "assistant", content: "Network error — please try again." }]);
